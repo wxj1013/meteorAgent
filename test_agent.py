@@ -1,0 +1,209 @@
+import json
+import shutil
+import tempfile
+import threading
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from types import SimpleNamespace
+
+from agent import Agent, SKILL_POLICIES
+from coordinator_client import CoordinatorClient
+from skill import Skills
+from worker import Worker
+
+from coordinator import Coordinator, CoordinatorServer
+
+
+def reply(*calls):
+    return SimpleNamespace(content=None, tool_calls=[
+        SimpleNamespace(id=f"call-{index}", function=SimpleNamespace(name=name, arguments=json.dumps(args)))
+        for index, (name, args) in enumerate(calls)
+    ])
+
+
+class AgentTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        self.project = root / "project"
+        self.project.mkdir()
+        self.server = CoordinatorServer(("127.0.0.1", 0), Coordinator(root / "meteor.db"), "token")
+        thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.client = CoordinatorClient(f"http://127.0.0.1:{self.server.server_port}", "token")
+        self.task_id = self.client.call("create", project_id="test", content="试一个模型", criteria={
+            "metric": "score", "threshold": 0.8, "comparison": "gte"})["task_id"]
+        self.projects = {"test": self.project}
+        self.root = root
+
+    def loaded(self):
+        return self.client.call("load", task_id=self.task_id)
+
+    def steps(self, agent, count):
+        for _ in range(count):
+            self.assertTrue(agent.step(self.task_id))
+
+    def test_skill_markdown_cannot_grant_extra_tools(self):
+        docs = shutil.copytree(Path(__file__).with_name("skills"), self.root / "skills")
+        doc = docs / "analysis/data-exploration.md"
+        for content, error in [
+            ("授权的工具：read_text，arbitrary_tool", "未经代码授权"),
+            ("授权的工具：read_text，read_text", "重复"),
+            ("授权的工具: read_text", "有且只有一行"),
+            ("授权的工具：read_text\n授权的工具：write_text", "有且只有一行"),
+        ]:
+            with self.subTest(content=content):
+                doc.write_text(content, encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, error):
+                    Skills(docs, SKILL_POLICIES)
+
+    def test_skill_index_recurses_and_reports_unknown_and_missing_documents(self):
+        docs = self.root / "skills"
+        doc = docs / "modeling/classification/tabular.md"
+        doc.parent.mkdir(parents=True)
+        doc.write_text("授权的工具：read_text\nprivate instructions", encoding="utf-8")
+        validator = object()
+        policy = {"modeling/classification/tabular": ("Tabular metadata", {"read_text"}, validator)}
+        skills = Skills(docs, policy)
+        self.assertEqual(skills.list_category(), {"category": "", "categories": ["modeling"], "skills": []})
+        self.assertEqual(skills.list_category("modeling"), {
+            "category": "modeling", "categories": ["modeling/classification"], "skills": [],
+        })
+        self.assertEqual(skills.list_category("modeling/classification"), {
+            "category": "modeling/classification", "categories": [],
+            "skills": [{"name": "modeling/classification/tabular", "description": "Tabular metadata"}],
+        })
+        self.assertIs(skills.get("modeling/classification/tabular").validator, validator)
+        with self.assertRaisesRegex(ValueError, "未知 Skill 类别"):
+            skills.list_category("modeling/../classification")
+        with self.assertRaisesRegex(ValueError, "未知 Skill"):
+            skills.get("modeling/classification")
+        with self.assertRaisesRegex(ValueError, "未注册.*tabular.*缺少.*registered"):
+            Skills(docs, {"analysis/registered": ("Unavailable", set(), validator)})
+
+    def test_agent_only_advertises_root_then_requested_metadata_and_selected_prompt(self):
+        received = []
+        calls = iter([
+            reply(("list_skills", {"category": "modeling"})),
+            reply(("load_skill", {"name": "modeling/train-evaluate"})),
+            reply(("list_skills", {"category": "analysis"})),  # disabled inside a skill
+        ])
+
+        def chat(**kwargs):
+            received.append(kwargs)
+            return next(calls)
+
+        agent = Agent(self.client, SimpleNamespace(chat=chat), self.projects)
+        self.steps(agent, 6)
+        self.assertIn("Skill 根类别：analysis、modeling", received[0]["hist"][0]["content"])
+        for item in received[:2]:
+            system = item["hist"][0]["content"]
+            self.assertNotIn("建模、训练和评估", system)
+            self.assertNotIn("授权的工具：", system)
+        listing = json.loads(received[1]["hist"][-1]["content"])
+        self.assertEqual(listing, {"ok": True, "result": {
+            "category": "modeling", "categories": [],
+            "skills": [{"name": "modeling/train-evaluate", "description": "建模、训练和评估，交付指标与模型产物"}],
+        }})
+        selected = received[2]["hist"][0]["content"]
+        self.assertIn("当前 Skill：modeling/train-evaluate", selected)
+        self.assertIn("# 建模实验", selected)
+        self.assertNotIn("# 数据分析", selected)
+        self.assertNotIn("Skill 根类别", selected)
+        self.assertNotIn("list_skills", {tool["function"]["name"] for tool in received[2]["tools"]})
+        self.assertFalse(json.loads(self.loaded()["history"][-1]["content"])["ok"])
+
+    def test_updates_wait_for_complete_tool_batch_and_skill_tools_do_not_leak(self):
+        calls = iter([
+            reply(("load_skill", {"name": "analysis"})),
+            reply(("write_text", {"path": "a.txt", "content": "a"}), ("write_text", {"path": "b.txt", "content": "b"})),
+            reply(("list_runs", {})),  # modeling-only, even if the model asks for it
+            reply(("finish_skill", {"evidence": "a.txt"})),
+            reply(("abort_skill", {"reason": "没有报告"})),
+            reply(("write_text", {"path": "no.txt", "content": "no"})),
+        ])
+        agent = Agent(self.client, SimpleNamespace(chat=lambda **kwargs: next(calls)), self.projects)
+        self.steps(agent, 4)  # load skill, ask for two tools, execute first tool
+        self.client.call("update", task_id=self.task_id, content="先保留旧输出")
+        self.steps(agent, 1)
+        hist = self.loaded()["history"]
+        self.assertEqual([item["role"] for item in hist[-3:]], ["assistant", "tool", "tool"])
+        self.steps(agent, 1)
+        self.assertIn("先保留旧输出", self.loaded()["history"][-1]["content"])
+        self.assertTrue((self.project / "b.txt").exists())
+        self.steps(agent, 2)
+        self.assertIn("授权", self.loaded()["history"][-1]["content"])
+        self.steps(agent, 2)
+        self.assertIn("Markdown", self.loaded()["history"][-1]["content"])
+        self.assertEqual(self.loaded()["state"]["skill"], "analysis/data-exploration")  # legacy alias normalized
+        self.steps(agent, 4)
+        self.assertIsNone(self.loaded()["state"]["skill"])
+        self.assertFalse((self.project / "no.txt").exists())
+        self.assertIn("授权", self.loaded()["history"][-1]["content"])
+
+    def test_two_worker_programs_share_project_id_and_keep_old_run_version(self):
+        other_root = self.root / "other-project"
+        other_root.mkdir()
+        script = "import os\nfrom pathlib import Path\n(Path(os.environ['METEOR_RUN_DIR']) / 'node.txt').write_text(os.environ['METEOR_PROJECT_DIR'], encoding='utf-8')\n"
+        for root in (self.project, other_root):
+            (root / "train.py").write_text(script, encoding="utf-8")
+        calls = iter([reply(("load_skill", {"name": "modeling"})), reply(
+            ("submit_run", {"script_path": "train.py", "target_worker": "node-a"}),
+            ("submit_run", {"script_path": "train.py", "target_worker": "node-b"}),
+        )])
+        agent = Agent(self.client, SimpleNamespace(chat=lambda **kwargs: next(calls)), self.projects)
+        self.steps(agent, 5)
+        worker_a = Worker(self.client, "node-a", self.projects, state_dir=self.root / "receipts")
+        worker_b = Worker(self.client, "node-b", {"test": other_root}, state_dir=self.root / "receipts")
+        claims = [worker.claim() for worker in (worker_a, worker_b)]
+        self.assertNotEqual(claims[0]["run_id"], claims[1]["run_id"])
+        self.client.call("update", task_id=self.task_id, content="下次用新阈值", criteria={
+            "metric": "score", "threshold": 0.9, "comparison": "gte"})
+        workers = (worker_a, worker_b)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda pair: pair[0].execute(pair[1]), zip(workers, claims)))
+        for worker, lease, root, result in zip(workers, claims, (self.project, other_root), results):
+            self.assertEqual(result["status"], "succeeded", result)
+            self.assertEqual((root / "runs" / lease["run_id"] / "node.txt").read_text(encoding="utf-8"), str(root))
+            self.client.call("finish", worker_id=worker.worker_id, run_id=lease["run_id"], result=result)
+        self.steps(agent, 1)
+        loaded = self.loaded()
+        self.assertEqual(loaded["state"]["version"], 2)
+        self.assertEqual(loaded["state"]["criteria"]["threshold"], 0.9)
+        self.assertIn("下次用新阈值", loaded["history"][-3]["content"])
+        self.assertEqual([run["version"] for run in self.client.call("runs", task_id=self.task_id)], [1, 1])
+
+    def test_worker_result_survives_agent_restart_and_can_be_accepted(self):
+        (self.project / "train.py").write_text('''import json, os
+from pathlib import Path
+out = Path(os.environ["METEOR_RUN_DIR"])
+(out / "model.bin").write_bytes(b"model")
+(out / "result.json").write_text(json.dumps({"metrics":{"score":0.7},"artifacts":{"model":"model.bin"}}))
+''', encoding="utf-8")
+        calls = iter([reply(("load_skill", {"name": "modeling"})),
+                      reply(("submit_run", {"script_path": "train.py", "target_worker": "node-a"}))])
+        self.steps(Agent(self.client, SimpleNamespace(chat=lambda **kwargs: next(calls)), self.projects), 4)
+        self.assertEqual(self.loaded()["status"], "waiting")
+        self.assertIsNone(self.client.call("claim", worker_id="node-b", projects=["test"]))
+        worker = Worker(self.client, "node-a", self.projects, state_dir=self.root / "receipts")
+        lease = worker.claim()
+        result = worker.execute(lease)
+        self.assertEqual(result["status"], "succeeded", result)
+        self.client.call("finish", worker_id="node-a", run_id=lease["run_id"], result=result)
+        calls = iter([reply(("finish_skill", {"evidence": lease["run_id"]})),
+                      reply(("finish_task", {"summary": "记录结果，未达标", "status": "completed"}))])
+        self.steps(Agent(self.client, SimpleNamespace(chat=lambda **kwargs: next(calls)), self.projects), 5)
+        self.assertEqual(self.loaded()["status"], "done")
+        run = self.client.call("runs", task_id=self.task_id)[0]
+        self.assertEqual(run["expectation"], "not_met")
+        self.assertEqual(run["result"]["metrics"]["score"], 0.7)
+        self.assertTrue((self.project / run["result"]["artifacts"]["model"]).exists())
+        self.assertEqual(self.loaded()["state"]["final"]["status"], "completed")
+
+
+if __name__ == "__main__":
+    unittest.main()

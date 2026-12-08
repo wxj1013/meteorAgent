@@ -1,0 +1,11 @@
+{
+  "mode": "worker",
+  "url": "http://127.0.0.1:7778",
+  "worker_id": "node-a",
+  "token_env": "METEOR_WORKER_TOKEN",
+  "projects": {"chess": "../MeteorAgentWs"},
+  "slots": 1,
+  "heartbeat_interval": 3,
+  "poll_interval": 2,
+  "state_dir": ".meteor/worker-state"
+}
